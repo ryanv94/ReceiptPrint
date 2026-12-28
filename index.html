@@ -124,6 +124,8 @@ dialog li{margin-bottom:6px}dialog ul{padding-left:20px;margin:0 0 10px}
   #mat{min-width:calc(500px*var(--z))}
   #ruler{display:none}
 }
+dialog .acts+.hint{margin-top:9px}
+dialog h3+.acts{margin-top:0}
 </style>
 </head>
 <body>
@@ -3117,7 +3119,7 @@ function escpos({ bw, H, rows }, copies = 1) {
 
 /* ---------- Printer connection ---------- */
 let link = null;                           // {name, send(chunk), close(), dev}
-const canUsb = 'usb' in navigator, canSerial = 'serial' in navigator;
+const canUsb = 'usb' in navigator, canSerial = 'serial' in navigator, canBle = 'bluetooth' in navigator;
 function setLink(l) { link = l; $('#printer').classList.toggle('on', !!l); $('#printer span').textContent = l ? l.name : 'Connect printer'; if ($('#dlg').open) printerDialog(); }
 function usbRoute(dev) {
   const all = dev.configurations.flatMap(c => c.interfaces.flatMap(i => i.alternates.map(a => ({ c, i, a, out: a.endpoints.find(p => p.direction === 'out' && p.type === 'bulk') })))).filter(r => r.out);
@@ -3136,6 +3138,7 @@ async function useUsb(dev) {
     throw new Error('Your computer found the printer but something else is holding it. Remove it from System Settings, Printers & Scanners, close other printing apps and tabs, unplug it, plug it back in and connect again.', { cause: err });
   }
   setLink({
+    again: () => useUsb(dev),
     name: dev.productName?.trim() || 'USB printer', dev,
     async send(chunk) {
       const res = await dev.transferOut(r.out.endpointNumber, chunk);
@@ -3148,37 +3151,65 @@ async function useUsb(dev) {
 async function connectUsb(any) {
   const dev = await navigator.usb.requestDevice({ filters: any ? [] : [{ classCode: 7 }] }); await swap(); await useUsb(dev);
 }
-async function connectSerial() {
-  const port = await navigator.serial.requestPort(); await swap();
-  try { await port.open({ baudRate: +cfg.baud, bufferSize: 4096 }); } catch (err) { throw new Error('That serial port is busy or unavailable. Unplug the printer, plug it back in and try again.', { cause: err }); }
-  setLink({ name: 'Serial printer', dev: port, async send(c) { const w = port.writable.getWriter(); try { await w.write(c); } finally { w.releaseLock(); } return c.length; }, close: () => port.close() });
+async function useSerial(port) {              // USB serial chips, and paired Bluetooth printers (Serial Port Profile)
+  try { await port.open({ baudRate: +cfg.baud, bufferSize: 4096 }); } catch (err) { throw new Error('Chrome found it but couldn’t open the connection. Check the printer is on and awake, and that no phone or other app is connected to it. Then turn it off and on and try again.', { cause: err }); }
+  const bt = port.getInfo?.().bluetoothServiceClassId != null; let writer = null;
+  setLink({
+    name: bt ? 'Bluetooth printer' : 'Serial printer', dev: port, size: 512, again: () => useSerial(port),
+    async send(c) { writer = port.writable.getWriter(); try { await writer.write(c); } finally { try { writer.releaseLock(); } catch { /* aborted */ } writer = null; } return c.length; },
+    async close() { if (writer) { try { await Promise.race([writer.abort(), new Promise(r => setTimeout(r, 800))]); } catch { /* already failing */ } await new Promise(r => setTimeout(r)); } await port.close(); },
+  });
+}
+async function connectSerial() { const port = await navigator.serial.requestPort(); await swap(); await useSerial(port); }
+
+/* Bluetooth Low Energy: services and characteristics used by common receipt printers */
+const BLE = [0x18f0, 0xff00, 0xffe0, 0xfff0, 0xae30, 0xfee7, 'e7810a71-73ae-499d-8c15-faa9aef0c3f2', '49535343-fe7d-4ae5-8fa9-9fafd205e455', '0000ff80-0000-1000-8000-00805f9b34fb'];
+const BLE_KNOWN = /^(00002af1|0000ff02|0000ae01|bef8d6c9|49535343-8841|0000ffe1|0000fff2)/;
+async function connectBle() {
+  const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE }); await swap(); await useBle(dev);
+}
+async function useBle(dev) {
+  let ch;
+  try {
+    const gatt = await dev.gatt.connect(), all = [];
+    for (const sv of await gatt.getPrimaryServices()) for (const c of await sv.getCharacteristics()) if (c.properties.write || c.properties.writeWithoutResponse) all.push(c);
+    ch = all.find(c => BLE_KNOWN.test(c.uuid)) || all[0];
+  } catch (err) { if (dev.gatt.connected) dev.gatt.disconnect(); throw new Error('That device didn’t offer a print connection this way. Pair it in System Settings and use “Choose paired printer” instead.', { cause: err }); }
+  if (!ch) { dev.gatt.disconnect(); throw new Error('That device can’t receive print data. Pick a different one.'); }
+  const l = { name: dev.name || 'Bluetooth printer', dev, size: 180, again: () => useBle(dev),
+    async send(c) { if (ch.properties.write) await ch.writeValueWithResponse(c); else { await ch.writeValueWithoutResponse(c); await new Promise(r => setTimeout(r, 20)); } return c.length; },
+    async close() { dev.gatt.disconnect(); } };
+  dev.addEventListener('gattserverdisconnected', () => { if (link === l && !busy) { setLink(null); toast('The Bluetooth printer disconnected. It may have gone to sleep.'); } }, { once: true });
+  setLink(l);
 }
 async function swap() { const l = link; if (!l) return; setLink(null); try { await l.close(); } catch { /* gone */ } }
 if (canUsb) navigator.usb.addEventListener('disconnect', ev => { if (link?.dev === ev.device) { setLink(null); toast('Printer unplugged.'); } });
 if (canUsb) navigator.usb.addEventListener('connect', async ev => { if (!link) try { await useUsb(ev.device); } catch { /* user can connect by hand */ } });
-if (canSerial) navigator.serial.addEventListener('disconnect', ev => { if (link?.dev === ev.target) { setLink(null); toast('Printer unplugged.'); } });
+if (canSerial) navigator.serial.addEventListener('disconnect', ev => { if (link?.dev === ev.target) { setLink(null); toast('Printer disconnected.'); } });
 
 let busy = null;
 async function sendJob(bytes) {
-  if (busy) return; const job = busy = { stop: false }, btn = $('#print'), l = link; let at = 0, slow, timer;
-  const SIZE = 2048;
+  if (busy) return; const job = busy = { stop: false }; const halted = new Promise(ok => { job.halt = ok; });
+  const btn = $('#print'), l = link; let at = 0, slow, timer;
+  const SIZE = l.size || 2048;
   const wait = () => { clearTimeout(timer); timer = setTimeout(() => { slow = true; toast('The printer has stopped taking data. Check that it’s on, the lid is shut and it has paper. Press Stop to give up.', 1e6); }, 12000); };
   btn.textContent = 'Stop';
   try {
     while (at < bytes.length && !job.stop) {
-      wait(); const n = await l.send(bytes.slice(at, at + SIZE)); at += n; if (!n) throw new Error('The printer took no data.');
+      wait(); const sent = l.send(bytes.slice(at, at + SIZE)); sent.catch(() => {}); const n = await Promise.race([sent, halted]);
+      if (job.stop) break; at += n; if (!n) throw new Error('The printer took no data.');
       if (slow) { slow = false; $('#toast').hidden = true; }
       btn.style.setProperty('--p', at / bytes.length * 100 + '%');
     }
     if (!job.stop) toast('Sent to the printer.');
   } catch (err) {
-    if (!job.stop) { toast(err.message?.startsWith('The printer') ? err.message : 'Printing stopped because the connection was lost. Check the cable, reconnect and print again.', 9000); await swap(); }
+    if (!job.stop) { toast(err.message?.startsWith('The printer rejected') ? err.message : 'Printing stopped because the connection was lost. Check the printer is on and close by, or that its cable is in, then reconnect and print again.', 9000); await swap(); }
   } finally { clearTimeout(timer); if (busy === job) { busy = null; btn.textContent = 'Print'; btn.style.setProperty('--p', '0%'); } }
 }
 async function stopJob() {                 // closing the port is the only way out of a blocked transfer
-  if (!busy) return; busy.stop = true; const usb = link; await Promise.race([swap(), new Promise(r => setTimeout(r, 1500))]);
+  if (!busy) return; busy.stop = true; busy.halt(0); const usb = link; await Promise.race([swap(), new Promise(r => setTimeout(r, 1500))]);
   toast('Stopped. The printer may finish what it already has.');
-  if (usb?.dev?.transferOut) setTimeout(async () => { try { await useUsb(usb.dev); } catch { /* reconnect by hand */ } }, 400);
+  if (usb?.again) setTimeout(async () => { try { await usb.again(); } catch { /* reconnect by hand */ } }, 400);
 }
 async function printNow() {
   if (!doc.els.length) return toast('The paper is blank. Add something first.');
@@ -3201,17 +3232,20 @@ function rescale(from, to) { const k = to / from; doc.els.forEach(e => { e.x = M
 function printerDialog(wantPrint) {
   const d = $('#dlg'), err = h('p', { className: 'warn', role: 'alert' });
   const say = m => { const n = $('#dlg [role=alert]'); if (n) n.textContent = m; };
-  const go = fn => async () => { say(''); try { await fn(); if (link && wantPrint === true) { d.close(); printNow(); } } catch (x) { if (x.name === 'NotFoundError') say('No printer chosen. If yours wasn’t in the list, check it’s switched on, then try “Show all USB devices”.'); else say(x.message); } };
+  const go = fn => async () => { say(''); try { await fn(); if (link && wantPrint === true) { d.close(); printNow(); } } catch (x) { if (x.name === 'NotFoundError') say('No printer chosen. If yours wasn’t in the list, check it’s switched on, then try the other buttons here.'); else say(x.message); } };
   const save = (k, v) => { if (k === 'width') { checkpoint(); rescale(cfg.width, v); } cfg[k] = v; store.set('rs.printer', cfg); if (k === 'width') { draw(); inspect(); } };
   const opt = (label, k, opts) => F(label, h('select', { onchange: ev => save(k, typeof PRINTER_DEFAULTS[k] === 'number' ? +ev.target.value : ev.target.value) }, opts.map(([v, t]) => h('option', { value: v, selected: cfg[k] === v }, t))));
   const wasOpen = d.querySelector('details')?.open;
-  const help = !canUsb && !canSerial;
-  d.replaceChildren(h('h2', { id: 'dlgt' }, 'Printer'),
-    help ? h('p', { className: 'warn' }, 'This browser can’t talk to USB printers. Open this file in Google Chrome or Microsoft Edge.') :
-    link ? h('p', {}, `Connected to ${link.name}.`) : h('p', {}, 'Plug the printer in with its USB-C cable, switch it on, then choose it from the list Chrome shows.'),
+  const help = !canUsb && !canSerial && !canBle;
+  d.replaceChildren(...[h('h2', { id: 'dlgt' }, 'Printer'),
+    help ? h('p', { className: 'warn' }, 'This browser can’t talk to receipt printers. Open this file in Google Chrome or Microsoft Edge.') :
+    link ? h('p', {}, `Connected to ${link.name}.`) : h('p', {}, 'Switch the printer on, then connect with a cable or over Bluetooth.'),
     err,
     help ? '' : link ? h('div', { className: 'acts' }, h('button', { className: 'primary', onclick: () => { d.close(); testStrip(); } }, 'Print a test strip'), h('button', { onclick: swap }, 'Disconnect'))
-      : h('div', { className: 'acts' }, canUsb ? h('button', { className: 'primary', onclick: go(() => connectUsb(false)) }, 'Choose printer') : '', canUsb ? h('button', { onclick: go(() => connectUsb(true)) }, 'Show all USB devices') : '', canSerial ? h('button', { onclick: go(connectSerial) }, 'Use a serial port') : ''),
+      : [canUsb && [h('h3', {}, 'USB cable'), h('div', { className: 'acts' }, h('button', { className: 'primary', onclick: go(() => connectUsb(false)) }, 'Choose USB printer'), h('button', { onclick: go(() => connectUsb(true)) }, 'Show all USB devices')), h('p', { className: 'hint' }, 'Nothing listed? Some printers aren’t detected through a USB-C to USB-C cable. Use a USB-A adapter, or Bluetooth.')],
+        (canSerial || canBle) && [h('h3', {}, 'Bluetooth'), h('p', { className: 'hint' }, 'Pair the printer in System Settings, Bluetooth, first. If it asks for a PIN, try 0000 or 1234.'),
+          h('div', { className: 'acts' }, canSerial ? h('button', { className: 'primary', onclick: go(connectSerial) }, 'Choose paired printer') : '', canBle ? h('button', { onclick: go(connectBle) }, 'Search for nearby printers') : ''),
+          h('p', { className: 'hint' }, 'The paired list also shows cable printers that connect as a serial port.')]].filter(Boolean).flat(),
     h('h3', {}, 'Print settings'),
     opt('Darkness', 'heat', [[0, 'Printer’s own setting'], [60, 'Lighter'], [120, 'Darker'], [180, 'Darkest, slower']]),
     F('Paper fed out at the end (mm)', h('input', { type: 'number', min: 0, max: 100, value: cfg.feed, oninput: ev => save('feed', clamp(num(ev.target.value), 0, 100)) })),
@@ -3222,7 +3256,7 @@ function printerDialog(wantPrint) {
       opt('Print width', 'width', [[384, '48 mm, 384 dots (most 58 mm printers)'], [360, '45 mm, 360 dots'], [432, '54 mm, 432 dots']]),
       opt('Block size', 'band', [[24, 'Small'], [128, 'Medium'], [255, 'Large']]),
       opt('Serial speed', 'baud', [[9600, '9600'], [19200, '19200'], [38400, '38400'], [115200, '115200']])),
-    h('div', { className: 'acts' }, h('button', { onclick: () => d.close() }, 'Done')));
+    h('div', { className: 'acts' }, h('button', { onclick: () => d.close() }, 'Done'))].flat());
   if (!d.open) d.showModal();
 }
 
